@@ -1,0 +1,6 @@
+# SCADA web backend dependencies
+#
+# The backend is implemented with the Python standard library. This package
+# is optional in code but recommended so .env files are loaded consistently.
+
+python-dotenv>=1.0.0

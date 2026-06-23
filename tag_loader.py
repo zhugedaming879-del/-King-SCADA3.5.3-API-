@@ -1,55 +1,47 @@
 """
-tag_loader.py — 从 CSV 加载 tag 列表，一次批量解析全部 TagID
+tag_loader.py — CSV tag 解析与加载
 
-支持两种 CSV 格式：
+支持三种 CSV 格式：
 
-格式 A: 简易 CSV（手工维护）
-    tag_name,alias,initial_value
-    A1_测试_浮点数,float_val,0.0
-    A1_测试_整形,int_val,0
+格式 A: 用户友好 CSV（utf-8，GUI 导入推荐）
+    id,name,dataType,description,defaultValue,unit,group,minValue,maxValue
+    17952,A1_浮点数,DOUBLE,测试变量,20.0,,Group1,0,100
+    17953,A1_整形,INT32,测试变量,0,,Group1,0,9999
 
-格式 B: KingSCADA 工程导出 CSV（自动识别）
+格式 B: KingSCADA 工程导出（自动识别，GBK 编码）
     CSV_TAG_FILE_START
     ...
-    IO_DISC_START
-    ContainerType,TagID,TagName,...
-    1,10126,P58FLXLQ_A_GFM,...
-    IO_DISC_END
-    IO_FLOAT_START
-    ...
-    IO_FLOAT_END
+    MEM_DOUBLE_START
+    ContainerType,TagID,TagName,Description,...,MaxValue,MinValue,InitialValue,...,EngineerUnits,...
+    1,17952,A1_浮点数,...,100.0,0.0,20.0,...,None,...
+    MEM_DOUBLE_END
     CSV_TAG_FILE_END
 
-用法:
-    from tag_loader import load_tags
-
-    client.connect()
-    tags = load_tags(client, "tags.csv")   # {alias: TagInfo}
-
-    # 批量读
-    tids = [t.tag_id for t in tags.values()]
-    results = client.read_tags_by_id(tids)
-
-    # 批量写
-    client.write_tags_by_id({t.tag_id: 99.0 for t in tags.values()})
+格式 C: 简易 CSV（utf-8）
+    tag_name,alias,initial_value
+    Tag_温度,temp,25.0
 """
 
 import csv
 import io
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 
 @dataclass
 class TagInfo:
-    """单个 tag 的完整信息"""
-    tag_name: str
-    tag_id: int
-    alias: str
-    tag_type: str = ""          # 所属分区名称，如 IO_DISC / IO_FLOAT
-    description: str = ""       # Description 字段
-    initial_value: str = ""
+    """单个 tag 的完整元数据"""
+    tag_name: str              # KingSCADA 原始变量名
+    tag_id: int = 0            # 运行时 TagID
+    alias: str = ""            # Python 侧短别名
+    data_type: str = ""        # 数据类型名，如 INT32 / DOUBLE / FLOAT / STRING / BOOL / DISC
+    description: str = ""      # 变量描述
+    default_value: str = ""    # 默认值
+    unit: str = ""             # 工程单位
+    group: str = ""            # 分组名称
+    min_value: str = ""        # 下限
+    max_value: str = ""        # 上限
 
 
 # ── 编码检测 ────────────────────────────────────
@@ -58,246 +50,260 @@ _ENCODINGS = ["utf-8-sig", "gbk", "gb2312", "utf-8"]
 
 
 def _read_text(path: str) -> str:
-    """尝试多种编码读取文件，返回解码后的全文"""
-
-    raw = None
+    """多编码尝试读取，返回解码后全文"""
     with open(path, "rb") as f:
         raw = f.read()
-
     for enc in _ENCODINGS:
         try:
             return raw.decode(enc)
         except (UnicodeDecodeError, UnicodeError):
             continue
-
-    # 最后的兜底：用 GBK + errors='replace'
     return raw.decode("gbk", errors="replace")
 
 
-# ── 格式检测 ────────────────────────────────────
+# ── 格式判断 ────────────────────────────────────
 
 def _is_kingscada_export(text: str) -> bool:
-    """快速判断是否为 KingSCADA 工程导出格式"""
     return "_START" in text[:4096] and "TagID" in text[:4096]
 
 
-# ── 格式 A：简易 CSV ────────────────────────────
+def _is_user_friendly(text: str) -> bool:
+    """
+    判断是否为用户友好格式 —— 表头包含 id,name,dataType
+    """
+    first_line = text.split("\n", 1)[0].lower()
+    return "id" in first_line and "name" in first_line and "datatype" in first_line
 
-def _parse_simple(text: str) -> List[dict]:
-    """解析简易 CSV，返回 row dict 列表"""
 
+# ── 格式 A：用户友好 CSV ─────────────────────────
+
+def _parse_user_friendly(text: str) -> List[dict]:
+    """解析用户友好 CSV"""
     reader = csv.DictReader(io.StringIO(text))
     rows = list(reader)
-
     if not rows:
         raise ValueError("CSV is empty")
-
-    if "tag_name" not in rows[0]:
-        raise KeyError("Simple CSV must have a 'tag_name' column")
-
     return rows
 
 
-# ── 格式 B：KingSCADA 工程导出 ────────────────────
+# ── 格式 B：KingSCADA 导出 ────────────────────────
 
-# 分区 → (是否有数据, 导出列索引)
-# 列索引规则：第 1 列 ContainerType，第 2 列 TagID，第 3 列 TagName，第 4 列 Description
-SECTION_INFO = {
-    "IO_DISC":    (True,),
-    "IO_INT32":   (True,),
-    "IO_FLOAT":   (True,),
-    "IO_INT64":   (True,),
-    "IO_DOUBLE":  (True,),
-    "IO_STRING":  (True,),
-    "MEM_DISC":   (True,),
-    "MEM_INT32":  (True,),
-    "MEM_FLOAT":  (True,),
-    "MEM_INT64":  (True,),
-    "MEM_DOUBLE": (True,),
-    "MEM_STRING": (True,),
-    "REF_TAG":    (True,),
-    "STRUCT_TAG": (True,),
+SECTION_NAMES = (
+    "IO_DISC",   "IO_INT32",   "IO_FLOAT",   "IO_INT64",
+    "IO_DOUBLE", "IO_STRING",
+    "MEM_DISC",  "MEM_INT32",  "MEM_FLOAT",  "MEM_INT64",
+    "MEM_DOUBLE","MEM_STRING",
+    "REF_TAG",   "STRUCT_TAG",
+)
+_SECTION_SET = frozenset(SECTION_NAMES)
+
+# 各分区 → 列索引映射
+# 分区的列结构不同。关键列: 0=ContainerType, 1=TagID, 2=TagName, 3=Description
+# numeric 分区额外: 4=MaxValue, 5=MinValue, 6=InitialValue, 7=Sensitivity, 8=EngineerUnits
+
+_DISC_COLS  = {"tag_id": 1, "tag_name": 2, "description": 3,
+               "min_value": -1, "max_value": -1, "default_value": -1, "unit": -1}
+_NUMERIC_COLS = {"tag_id": 1, "tag_name": 2, "description": 3,
+                 "max_value": 4, "min_value": 5, "default_value": 6, "unit": 8}
+_STRING_COLS  = {"tag_id": 1, "tag_name": 2, "description": 3,
+                 "default_value": 4, "unit": -1, "min_value": -1, "max_value": -1}
+
+_SECTION_COL_MAP = {
+    "IO_DISC":     _DISC_COLS,  "MEM_DISC":     _DISC_COLS,
+    "IO_INT32":    _NUMERIC_COLS, "MEM_INT32":    _NUMERIC_COLS,
+    "IO_FLOAT":    _NUMERIC_COLS, "MEM_FLOAT":    _NUMERIC_COLS,
+    "IO_INT64":    _NUMERIC_COLS, "MEM_INT64":    _NUMERIC_COLS,
+    "IO_DOUBLE":   _NUMERIC_COLS, "MEM_DOUBLE":   _NUMERIC_COLS,
+    "IO_STRING":   _STRING_COLS,  "MEM_STRING":   _STRING_COLS,
+    "REF_TAG":     _DISC_COLS,
+    "STRUCT_TAG":  _DISC_COLS,
 }
 
-SECTION_NAMES = tuple(SECTION_INFO.keys())
+# 分区名 → 类型名缩写
+_SECTION_TYPE_NAME = {
+    "IO_DISC": "DISC",   "MEM_DISC": "DISC",
+    "IO_INT32": "INT32", "MEM_INT32": "INT32",
+    "IO_FLOAT": "FLOAT", "MEM_FLOAT": "FLOAT",
+    "IO_INT64": "INT64", "MEM_INT64": "INT64",
+    "IO_DOUBLE": "DOUBLE","MEM_DOUBLE": "DOUBLE",
+    "IO_STRING":"STRING","MEM_STRING": "STRING",
+    "REF_TAG": "REF",    "STRUCT_TAG": "STRUCT",
+}
 
 
 def _parse_kingscada(text: str) -> List[dict]:
-    """
-    解析 KingSCADA 工程导出 CSV
-
-    CSV 结构:
-        CSV_TAG_FILE_START
-        <SECTION>_START
-        ContainerType,TagID,TagName,...         ← 表头行
-        1,12345,TagName,...                     ← 数据行
-        <SECTION>_END
-        ,,,,,,...                               ← 空填充行
-        CSV_TAG_FILE_END
-
-    返回: [{"tag_name": ..., "tag_id": ..., "tag_type": ...}, ...]
-    """
-
     lines = text.splitlines()
     rows: List[dict] = []
-    tag_name_set: set = set()
+    seen: set = set()
 
     i = 0
     while i < len(lines):
         line = lines[i].strip()
-
-        # 检测分区开始标记: <NAME>_START
         section = _match_section_start(line)
         if section:
+            col_map = _SECTION_COL_MAP.get(section, _DISC_COLS)
+            type_name = _SECTION_TYPE_NAME.get(section, "")
+
             i += 1
-            # 跳过表头行（包含 TagID,TagName）
             if i < len(lines) and "TagID" in lines[i] and "TagName" in lines[i]:
                 i += 1
 
-            # 解析数据行直到 _END 或下一个 _START
             while i < len(lines):
                 curr = lines[i].strip()
-
-                # 结束条件
                 if curr.startswith(section + "_END"):
-                    i += 1
-                    break
+                    i += 1; break
                 if _match_section_start(curr):
                     break
-
-                # 跳过空行和全逗号填充行
                 if not curr or all(c in (",", "\t") for c in curr):
-                    i += 1
-                    continue
+                    i += 1; continue
 
-                # 尝试提取 Col2(TagID) 和 Col3(TagName) 和 Col4(Description)
-                tag_data = _extract_tag_row(curr, section)
+                tag_data = _extract_tag_row_ex(curr, section, type_name, col_map)
                 if tag_data:
                     name = tag_data["tag_name"]
-                    # 防止重复（同一 tag_name 可能出现在多个分区，保留第一个）
-                    if name not in tag_name_set:
-                        tag_name_set.add(name)
+                    if name not in seen:
+                        seen.add(name)
                         rows.append(tag_data)
-
                 i += 1
         else:
             i += 1
-
     return rows
 
 
 def _match_section_start(line: str) -> Optional[str]:
-    """如果行是 <NAME>_START，返回 NAME；否则返回 None"""
-
     if line.endswith("_START") and line != "CSV_TAG_FILE_START":
-        name = line[:-6]  # 去掉 _START
-        if name in SECTION_NAMES:
+        name = line[:-6]
+        if name in _SECTION_SET:
             return name
     return None
 
 
-def _extract_tag_row(line: str, section: str) -> Optional[dict]:
-    """
-    从一行 KingSCADA CSV 数据中提取 TagID, TagName, Description
+def _safe_col(parts: List[str], idx: int, default: str = "") -> str:
+    if idx < 0 or idx >= len(parts):
+        return default
+    return parts[idx].strip()
 
-    KingSCADA 导出格式（每列用逗号分隔）:
-        索引 0: ContainerType
-        索引 1: TagID
-        索引 2: TagName
-        索引 3: Description
 
-    返回: {"tag_name": ..., "tag_id": ..., "tag_type": ..., "description": ...}
-    """
-
+def _extract_tag_row_ex(line: str, section: str, type_name: str, col_map: dict) -> Optional[dict]:
     parts = line.split(",")
-
     if len(parts) < 3:
         return None
 
-    # ContainerType (idx 0) 必须是数字或为空（部分模板引用可能为空）
     container = parts[0].strip()
     if container and not container.isdigit():
         return None
 
-    # TagID (idx 1)
-    tag_id_str = parts[1].strip()
+    tag_id_str = _safe_col(parts, col_map["tag_id"])
     if not tag_id_str or not tag_id_str.isdigit():
         return None
 
-    # TagName (idx 2)
-    tag_name = parts[2].strip()
+    tag_name = _safe_col(parts, col_map["tag_name"])
     if not tag_name:
         return None
 
-    # Description (idx 3, 可选)
-    description = ""
-    if len(parts) >= 4:
-        description = parts[3].strip()
-
     return {
-        "tag_name": tag_name,
-        "tag_id": int(tag_id_str),
-        "tag_type": section,
-        "description": description,
+        "tag_name":      tag_name,
+        "tag_id":        int(tag_id_str),
+        "data_type":     type_name,
+        "description":   _safe_col(parts, col_map.get("description", 3)),
+        "default_value": _safe_col(parts, col_map.get("default_value", -1)),
+        "unit":          _safe_col(parts, col_map.get("unit", -1)),
+        "min_value":     _safe_col(parts, col_map.get("min_value", -1)),
+        "max_value":     _safe_col(parts, col_map.get("max_value", -1)),
+        "group":         "",
     }
 
 
-# ── 统一入口 ────────────────────────────────────
+# ── 格式 C：简易 CSV ─────────────────────────────
 
-def load_tags(client, csv_path: str) -> Dict[str, TagInfo]:
+def _parse_simple(text: str) -> List[dict]:
+    reader = csv.DictReader(io.StringIO(text))
+    rows = list(reader)
+    if not rows:
+        raise ValueError("CSV is empty")
+    if "tag_name" not in rows[0]:
+        raise KeyError("Simple CSV must have a 'tag_name' column")
+    return rows
+
+
+# ── 公共 API ────────────────────────────────────
+
+def parse_csv_metadata(csv_path: str) -> List[TagInfo]:
     """
-    从 CSV 加载 tag 并一次性批量解析全部 TagID
-
-    自动识别格式:
-      - KingSCADA 导出格式（含 _START/_END 分区标记）→ 解析 Col2/Col3
-      - 简易格式（tag_name,alias,initial_value）→ 直接读取
-
-    Args:
-        client: 已连接的 KingScadaClient (需已 connect)
-        csv_path: CSV 文件路径
+    离线解析 CSV 文件，提取 tag 元数据（不需要连接 SCADA）
 
     Returns:
-        dict[str, TagInfo] — key 为 alias（KingSCADA 格式中 alias = tag_name）
+        List[TagInfo] — 按 tag_id 升序排列
     """
-
     text = _read_text(csv_path)
 
     if _is_kingscada_export(text):
         row_dicts = _parse_kingscada(text)
+    elif _is_user_friendly(text):
+        row_dicts = _parse_user_friendly(text)
     else:
         row_dicts = _parse_simple(text)
 
     if not row_dicts:
         raise ValueError(f"No valid tag rows found in: {csv_path}")
 
-    # 提取 tag_name 列表
-    tag_names = [r["tag_name"] for r in row_dicts]
+    tags = []
+    for row in row_dicts:
+        name = row.get("tag_name", "") or row.get("name", "")
+        alias = row.get("alias", "") or name
+        tid_str = row.get("tag_id", "") or row.get("id", "0")
+        try:
+            tid = int(tid_str) if tid_str else 0
+        except ValueError:
+            tid = 0
 
-    # 一次性批量解析全部 TagID
-    name_id_map = client.get_tag_ids(tag_names)
+        # 数据类型统一：用户格式 dt="DOUBLE" → "DOUBLE"
+        dt = row.get("data_type", "") or row.get("dataType", "")
 
-    # 按 tag_id 升序排列（KingSCADA 导出按分区写入，id 无序）
-    sorted_rows = sorted(row_dicts, key=lambda r: name_id_map[r["tag_name"]])
+        tags.append(TagInfo(
+            tag_name=name,
+            tag_id=tid,
+            alias=alias.strip() or name,
+            data_type=dt.upper() if dt else "",
+            description=row.get("description", "") or row.get("desc", ""),
+            default_value=row.get("default_value", "") or row.get("defaultValue", ""),
+            unit=row.get("unit", "") or row.get("EngineerUnits", ""),
+            group=row.get("group", ""),
+            min_value=row.get("min_value", "") or row.get("minValue", ""),
+            max_value=row.get("max_value", "") or row.get("maxValue", ""),
+        ))
 
-    # 组装 TagInfo 字典
+    tags.sort(key=lambda t: t.tag_id)
+    return tags
+
+
+def load_tags(client, csv_path: str) -> Dict[str, TagInfo]:
+    """
+    从 CSV 加载 tag 并通过 DLL 一次性批量解析全部 TagID
+
+    Args:
+        client: 已连接的 KingScadaClient
+        csv_path: CSV 文件路径
+
+    Returns:
+        dict[str, TagInfo] — key 为 alias
+    """
+
+    tags_list = parse_csv_metadata(csv_path)
+
+    # 对 ID=0 的 tag（无预设 ID），通过 DLL 按名称解析
+    need_resolve = [t for t in tags_list if t.tag_id == 0]
+    if need_resolve:
+        name_id_map = client.get_tag_ids([t.tag_name for t in need_resolve])
+        for t in need_resolve:
+            t.tag_id = name_id_map[t.tag_name]
+
+    # 按 tag_id 排序
+    tags_list.sort(key=lambda t: t.tag_id)
+
     tags: Dict[str, TagInfo] = {}
-
-    for row in sorted_rows:
-        name = row["tag_name"]
-
-        # alias：简易 CSV 用 alias 列；KingSCADA 导出用 tag_name
-        alias = row.get("alias", "").strip() or name
-
+    for t in tags_list:
+        alias = t.alias or t.tag_name
         if alias in tags:
             raise ValueError(f"Duplicate alias: {alias}")
-
-        tags[alias] = TagInfo(
-            tag_name=name,
-            tag_id=name_id_map[name],
-            alias=alias,
-            tag_type=row.get("tag_type", ""),
-            description=row.get("description", ""),
-            initial_value=row.get("initial_value", ""),
-        )
-
+        tags[alias] = t
     return tags

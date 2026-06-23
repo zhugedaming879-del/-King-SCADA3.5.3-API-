@@ -1,4 +1,6 @@
 # kingscada/client.py
+import threading
+import time as _time_module
 
 from ctypes import (
     WinDLL,
@@ -12,12 +14,18 @@ from ctypes import (
 
 from .scada_types import *
 from .constants import *
-from .utils import parse_value, build_value, build_value_ex
+from .utils import parse_value, build_value_ex
 
 
 # KingSCADA 中常见的 GOOD 质量戳
 # 192 通常表示数据质量良好
 GOOD_QUALITY = 192
+
+# 批量操作上限（超过此数自动分片）
+MAX_BATCH_SIZE = 256
+
+# 连接状态缓存最小间隔（秒），避免高频 is_connected() 调用 DLL
+_CONN_CHECK_INTERVAL = 2.0
 
 
 class KingScadaClient:
@@ -42,6 +50,8 @@ class KingScadaClient:
         user,
         password,
         enable_tag_cache=True,
+        network_timeout=5000,
+        protocol="tcpip",
     ):
         """
         初始化 KingSCADA 客户端对象
@@ -65,15 +75,19 @@ class KingScadaClient:
         self.port = str(port)
         self.user = user
         self.password = password
+        self.network_timeout = int(network_timeout or 0)
+        self.protocol = protocol
 
         # 是否启用 TagID 缓存
         self.enable_tag_cache = enable_tag_cache
 
-        # TagID 缓存，结构为：
-        # {
-        #     "变量名": TagID
-        # }
+        # TagID 缓存
         self._tag_id_cache = {}
+
+        # 连接状态缓存（避免高频 DLL 调用）
+        self._conn_cached = False
+        self._conn_last_check = 0.0
+        self._conn_lock = threading.Lock()
 
         # 加载 KingSCADA SDK DLL
         try:
@@ -91,6 +105,17 @@ class KingScadaClient:
 
         # 初始化 DLL 函数原型
         self._init_functions()
+
+    def _protocol_flag(self):
+        """将配置中的协议名转换为 SDK ConnectionFlags"""
+        if isinstance(self.protocol, int):
+            return self.protocol
+        protocol = str(self.protocol or "tcpip").lower()
+        if protocol == "auto":
+            return KXTV_PROTOCOL_AUTO
+        if protocol == "ssl":
+            return KXTV_PROTOCOL_SSL
+        return KXTV_PROTOCOL_TCPIP
 
     # ──────────────────────────────────────────────
     #  DLL 函数初始化
@@ -291,6 +316,31 @@ class KingScadaClient:
                 "KingSCADA is not connected"
             )
 
+    def _fill_write_packet(self, packet, tag_id, value, quality, data_type=None):
+        """
+        Fill a write packet and keep string buffers alive for the DLL call.
+
+        Assigning a ctypes Structure copies FieldValue, so custom attributes
+        from build_value_ex() are not preserved on packet.FieldValue. Without
+        this extra reference, STRING/WSTRING writes can pass a stale pointer to
+        the DLL and appear successful without changing the tag value.
+        """
+
+        field_value = build_value_ex(value, data_type)
+
+        packet.TagID = tag_id
+        packet.FieldValue = field_value
+
+        keepalive = getattr(field_value, "_str_keepalive", None)
+        if keepalive is not None:
+            packet._str_keepalive = keepalive
+
+        packet.TimeStamp.dwLowDateTime = 0
+        packet.TimeStamp.dwHighDateTime = 0
+        packet.QualityStamp = quality
+
+        return keepalive
+
     # ──────────────────────────────────────────────
     #  连接管理
     # ──────────────────────────────────────────────
@@ -338,10 +388,10 @@ class KingScadaClient:
         opt.NetUserFlag = False
 
         # 网络超时时间，0 通常表示使用默认设置
-        opt.NetworkTimeout = 0
+        opt.NetworkTimeout = self.network_timeout
 
-        # 通信协议，这里使用 TCP/IP
-        opt.ConnectionFlags = KXTV_PROTOCOL_TCPIP
+        # 通信协议，默认 TCP/IP，可通过配置切换 auto/ssl
+        opt.ConnectionFlags = self._protocol_flag()
 
         # SDK 保留字段，按照原代码保持默认设置
         opt.Reserved1 = 1
@@ -393,11 +443,19 @@ class KingScadaClient:
         # 清理 TagID 缓存，避免下次连接到不同工程时缓存污染
         self.clear_tag_cache()
 
+        # 重置连接状态缓存
+        with self._conn_lock:
+            self._conn_cached = False
+            self._conn_last_check = 0.0
+
         return ret
 
-    def is_connected(self):
+    def is_connected(self, use_cache: bool = True):
         """
         判断当前是否连接 KingSCADA 服务器
+
+        Args:
+            use_cache: 是否使用本地缓存（默认启用，避免高频 DLL 调用）
 
         Returns:
             bool: True 表示已连接，False 表示未连接
@@ -407,12 +465,18 @@ class KingScadaClient:
         if not self.handle.value:
             return False
 
+        # 缓存有效期内直接返回
+        if use_cache and self._conn_cached:
+            if _time_module.time() - self._conn_last_check < _CONN_CHECK_INTERVAL:
+                return True
+
         # 调用 DLL 判断真实连接状态
-        return bool(
-            self.dll.KXTVServerIsConnected(
-                self.handle
+        with self._conn_lock:
+            self._conn_cached = bool(
+                self.dll.KXTVServerIsConnected(self.handle)
             )
-        )
+            self._conn_last_check = _time_module.time()
+            return self._conn_cached
 
     # ──────────────────────────────────────────────
     #  TagID 缓存管理
@@ -429,6 +493,39 @@ class KingScadaClient:
         """
 
         self._tag_id_cache.clear()
+
+    def reconnect(self, max_retries: int = 3, delay: float = 2.0) -> bool:
+        """
+        带重试的重新连接
+
+        Args:
+            max_retries: 最大重试次数
+            delay: 每次重试间隔（秒）
+
+        Returns:
+            bool: True 表示重连成功
+
+        Raises:
+            RuntimeError: 所有重试均失败时抛出
+        """
+        # 先断开（忽略断开过程中的错误）
+        try:
+            self.disconnect()
+        except Exception:
+            pass
+
+        last_error = None
+        for attempt in range(1, max_retries + 1):
+            try:
+                return self.connect()
+            except RuntimeError as e:
+                last_error = e
+                if attempt < max_retries:
+                    _time_module.sleep(delay)
+
+        raise RuntimeError(
+            f"重连失败（尝试 {max_retries} 次）: {last_error}"
+        )
 
     # ──────────────────────────────────────────────
     #  TagID 查询
@@ -672,15 +769,21 @@ class KingScadaClient:
             "value": value,
         }
 
-    def read_tags_by_id(self, tag_ids):
+    def read_tags_by_id(self, tag_ids, on_error="raise"):
         """
         批量根据 TagID 读取变量
 
         Args:
             tag_ids: TagID 列表，例如 [1001, 1002, 1003]
+            on_error: 错误处理策略
+                "raise" (默认) — 任一 tag 出错立即抛 RuntimeError
+                "skip"          — 跳过失败 tag，结果中附加 "error" 字段
 
         Returns:
             list[dict]: 每个元素结构与 read_tag_by_id 返回值一致
+
+        说明：
+            超过 MAX_BATCH_SIZE 时自动分片调用 DLL，避免缓冲区过大。
         """
 
         if not tag_ids:
@@ -688,43 +791,49 @@ class KingScadaClient:
 
         self._ensure_connected()
 
+        # 自动分片
+        all_results = []
+        for chunk_start in range(0, len(tag_ids), MAX_BATCH_SIZE):
+            chunk = tag_ids[chunk_start:chunk_start + MAX_BATCH_SIZE]
+            all_results.extend(
+                self._read_tags_by_id_chunk(chunk, on_error)
+            )
+
+        return all_results
+
+    def _read_tags_by_id_chunk(self, tag_ids, on_error):
+        """单次 DLL 批量读取（内部使用，不处理分片）"""
         n = len(tag_ids)
 
-        # 构造 TagID 数组
         ids = (c_uint32 * n)()
         for i, tid in enumerate(tag_ids):
             ids[i] = tid
 
-        # 接收多个变量的数据
         values = (KXTVTAG_DATA * n)()
-
-        # 接收每个变量的错误码
         errs = (c_uint32 * n)()
 
-        # 调用 DLL 批量读取
         ret = self.dll.KXTVTagGetTagValues(
-            self.handle,
-            n,
-            ids,
-            values,
-            errs,
+            self.handle, n, ids, values, errs,
         )
         self._check_ret(ret, "KXTVTagGetTagValues batch")
 
         results = []
-
-        # 逐个解析读取结果
         for i, tid in enumerate(tag_ids):
             if errs[i] != 0:
-                raise RuntimeError(
-                    f"ReadTag error, ID={tid}, error={errs[i]}"
-                )
+                if on_error == "skip":
+                    results.append({
+                        "tag_id": tid, "tag_name": None, "datatype": None,
+                        "quality": None, "value": None, "error": errs[i],
+                    })
+                    continue
+                else:
+                    raise RuntimeError(
+                        f"ReadTag error, ID={tid}, error={errs[i]}"
+                    )
 
             data = values[i]
-
             results.append({
-                "tag_id": tid,
-                "tag_name": None,
+                "tag_id": tid, "tag_name": None,
                 "datatype": data.FieldValue.DataType,
                 "quality": data.QualityStamp,
                 "value": parse_value(data.FieldValue),
@@ -809,7 +918,7 @@ class KingScadaClient:
         packet.TagID = tag_id
 
         # 根据 Python 值自动构造 KingSCADA FieldValue
-        packet.FieldValue = build_value(value)
+        self._fill_write_packet(packet, tag_id, value, quality)
 
         # 时间戳置 0，通常表示使用当前时间或由服务端处理
         packet.TimeStamp.dwLowDateTime = 0
@@ -871,7 +980,7 @@ class KingScadaClient:
         packet.TagID = tag_id
 
         # 使用扩展构造函数，允许显式指定数据类型
-        packet.FieldValue = build_value_ex(value, data_type)
+        self._fill_write_packet(packet, tag_id, value, quality, data_type)
 
         # 时间戳置 0
         packet.TimeStamp.dwLowDateTime = 0
@@ -899,80 +1008,161 @@ class KingScadaClient:
 
         return True
 
-    def write_tags_by_id(self, tag_id_value_pairs, quality=GOOD_QUALITY):
+    def write_tags_by_id(self, tag_id_value_pairs, quality=GOOD_QUALITY, on_error="raise"):
         """
         批量根据 TagID 写入变量
 
         Args:
             tag_id_value_pairs:
-                支持两种格式：
-
-                1. dict:
-                   {
-                       1001: 12.3,
-                       1002: 45
-                   }
-
-                2. list[tuple]:
-                   [
-                       (1001, 12.3),
-                       (1002, 45)
-                   ]
+                1. dict:  {1001: 12.3, 1002: 45}
+                2. list[tuple]:  [(1001, 12.3), (1002, 45)]
 
             quality: 质量戳
+            on_error: 错误处理策略
+                "raise" (默认) — 任一 tag 出错立即抛 RuntimeError
+                "skip"          — 跳过失败 tag，返回失败列表
 
         Returns:
-            bool: True 表示全部写入成功
+            on_error="raise": bool
+            on_error="skip":  list[(tag_id, error_code), ...]
+
+        说明：
+            超过 MAX_BATCH_SIZE 时自动分片。
         """
 
-        # 统一参数格式
         items = self._normalize_items(
-            tag_id_value_pairs,
-            key_name="tag_id",
+            tag_id_value_pairs, key_name="tag_id",
         )
 
         if not items:
-            return True
+            return True if on_error == "raise" else []
 
         self._ensure_connected()
 
+        # 自动分片
+        all_errors = []
+        for chunk_start in range(0, len(items), MAX_BATCH_SIZE):
+            chunk = items[chunk_start:chunk_start + MAX_BATCH_SIZE]
+            errs = self._write_tags_by_id_chunk(chunk, quality, on_error)
+            if on_error == "skip":
+                all_errors.extend(errs)
+            # raise 模式在 _write_tags_by_id_chunk 内部已抛异常
+
+        if on_error == "skip":
+            return all_errors
+        return True
+
+    def _write_tags_by_id_chunk(self, items, quality, on_error):
+        """单次 DLL 批量写入（内部使用）"""
         n = len(items)
-
-        # 构造写入数据包数组
         packets = (KXTVTAG_SET_VALUEPACKET * n)()
+        keepalives = []
 
-        # 填充每个写入数据包
         for i, (tid, val) in enumerate(items):
             packets[i].TagID = tid
-            packets[i].FieldValue = build_value(val)
-
-            # 时间戳置 0
+            keepalive = self._fill_write_packet(packets[i], tid, val, quality)
+            if keepalive is not None:
+                keepalives.append(keepalive)
             packets[i].TimeStamp.dwLowDateTime = 0
             packets[i].TimeStamp.dwHighDateTime = 0
-
-            # 设置质量戳
             packets[i].QualityStamp = quality
 
-        # 接收每个点位的写入错误码
         errs = (c_uint32 * n)()
-
-        # 调用 DLL 批量写入
         ret = self.dll.KXTVTagSetTagValues2(
-            self.handle,
-            n,
-            packets,
-            errs,
+            self.handle, n, packets, errs,
         )
         self._check_ret(ret, "KXTVTagSetTagValues2 batch")
 
-        # 检查每个点位是否写入成功
+        errors = []
         for i, (tid, _) in enumerate(items):
             if errs[i] != 0:
-                raise RuntimeError(
-                    f"WriteTag error, ID={tid}, error={errs[i]}"
-                )
+                if on_error == "skip":
+                    errors.append((tid, errs[i]))
+                else:
+                    raise RuntimeError(
+                        f"WriteTag error, ID={tid}, error={errs[i]}"
+                    )
 
+        return errors
+
+    def write_tags_by_id_ex(self, tag_id_value_types, quality=GOOD_QUALITY, on_error="raise"):
+        """
+        批量根据 TagID 写入变量，支持显式指定数据类型
+
+        Args:
+            tag_id_value_types:
+                list[tuple]:  [(tag_id, value, data_type_const), ...]
+                示例: [(17952, 25.5, KDB_VALUE_TYPE_FLOAT32), ...]
+
+            quality: 质量戳
+            on_error: "raise" (默认) 或 "skip"
+
+        Returns:
+            on_error="raise": bool
+            on_error="skip":  list[(tag_id, error_code), ...]
+
+        说明：
+            使用此方法可确保 FLOAT 写入 r4Val 而非 r8Val。
+            超过 MAX_BATCH_SIZE 时自动分片。
+        """
+
+        if not tag_id_value_types:
+            return True if on_error == "raise" else []
+
+        self._ensure_connected()
+
+        # 统一格式：支持 (id, val) 或 (id, val, type_const)
+        items = []
+        for entry in tag_id_value_types:
+            if len(entry) == 2:
+                items.append((entry[0], entry[1], None))  # type=None → 自动推断
+            else:
+                items.append((entry[0], entry[1], entry[2]))
+
+        # 自动分片
+        all_errors = []
+        for chunk_start in range(0, len(items), MAX_BATCH_SIZE):
+            chunk = items[chunk_start:chunk_start + MAX_BATCH_SIZE]
+            errs = self._write_tags_by_id_ex_chunk(chunk, quality, on_error)
+            if on_error == "skip":
+                all_errors.extend(errs)
+
+        if on_error == "skip":
+            return all_errors
         return True
+
+    def _write_tags_by_id_ex_chunk(self, items, quality, on_error):
+        """单次 DLL 批量写入（内部使用）"""
+        n = len(items)
+        packets = (KXTVTAG_SET_VALUEPACKET * n)()
+        keepalives = []
+
+        for i, (tid, val, dt_const) in enumerate(items):
+            packets[i].TagID = tid
+            keepalive = self._fill_write_packet(packets[i], tid, val, quality, dt_const)
+            if keepalive is not None:
+                keepalives.append(keepalive)
+            packets[i].TimeStamp.dwLowDateTime = 0
+            packets[i].TimeStamp.dwHighDateTime = 0
+            packets[i].QualityStamp = quality
+
+        errs = (c_uint32 * n)()
+        ret = self.dll.KXTVTagSetTagValues2(
+            self.handle, n, packets, errs,
+        )
+        self._check_ret(ret, "KXTVTagSetTagValues2 batch")
+
+        errors = []
+        for i, (tid, _, _) in enumerate(items):
+            if errs[i] != 0:
+                if on_error == "skip":
+                    errors.append((tid, errs[i]))
+                else:
+                    raise RuntimeError(
+                        f"WriteTag error, ID={tid}, error={errs[i]}"
+                    )
+
+        return errors
 
     def write_tags(self, tag_value_pairs, quality=GOOD_QUALITY):
         """

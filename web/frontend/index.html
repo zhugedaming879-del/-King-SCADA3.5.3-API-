@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ScadaLink 工业数据交互平台</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/element-plus/dist/index.css" />
+  <link rel="stylesheet" href="css/theme.css" />
+</head>
+<body>
+  <div id="app">
+    <div style="display:flex;justify-content:center;align-items:center;height:100vh;color:#6B7280;font-size:14px">
+      正在加载 KingSCADA 客户端...
+    </div>
+  </div>
+
+  <!-- CDN 依赖 -->
+  <script src="https://cdn.jsdelivr.net/npm/vue@3/dist/vue.global.prod.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/element-plus/dist/index.full.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@element-plus/icons-vue"></script>
+  <script src="https://cdn.jsdelivr.net/npm/vue-router@4/dist/vue-router.global.prod.js"></script>
+
+  <!-- 应用脚本（加载顺序不可变） -->
+  <script src="js/api.js"></script>
+  <script src="js/utils.js"></script>
+  <script src="js/store.js"></script>
+
+  <!-- 组件 -->
+  <script src="js/components/DashboardView.js"></script>
+  <script src="js/components/ConnectionView.js"></script>
+  <script src="js/components/DataManageView.js"></script>
+  <script src="js/components/DataMonitorView.js"></script>
+  <script src="js/components/ReadWriteView.js"></script>
+  <script src="js/components/HistoryView.js"></script>
+  <script src="js/components/LogViewerView.js"></script>
+
+  <!-- 主应用 -->
+  <script src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+# SCADA_API Python dependencies
+#
+# The core SDK wrapper and the web backend use only the Python standard
+# library. This package is optional in code but recommended so .env files
+# are loaded consistently.
+
+python-dotenv>=1.0.0
